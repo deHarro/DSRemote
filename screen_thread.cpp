@@ -52,6 +52,18 @@ namespace {
 QMutex ds2_raw_mutex;
 DS2RawSnapshot ds2_raw_state;
 bool ds2_raw_pending = false;
+
+// DS2302 vertical scale sync: publish only real scope changes, so a locally
+// queued :CHANn:SCAL command is never overwritten by an old scope poll.
+// GUI and worker access this state only between serialized screen-thread runs.
+struct DS2ChannelScaleSync {
+    double last_polled[2] = {0.0, 0.0};
+    double change_from[2] = {0.0, 0.0};
+    double change_to[2] = {0.0, 0.0};
+    bool valid[2] = {false, false};
+    bool pending[2] = {false, false};
+};
+DS2ChannelScaleSync ds2_channel_scale_sync;
 // Higher STOP/RAW cap. The current LAN path accepts up to 2 MiB per binary block;
 // this cap keeps a single channel below 1 MiB of raw ADC data.
 constexpr int DS2_RAW_SAFE_POINT_LIMIT = 1400000;
@@ -479,6 +491,8 @@ void screen_thread::set_device(struct tmcdev *tmdev)
     params.ds2_pending_activechannel = -1;
     params.ds2_timescale_last_valid = 0;
     params.ds2_timescale_change_pending = 0;
+    // A reconnect starts a fresh scope-scale baseline.
+    ds2_channel_scale_sync = DS2ChannelScaleSync();
 
     device = tmdev;
 
@@ -544,6 +558,18 @@ void screen_thread::set_params(struct device_settings *dev_parms)
     params.chanscale[1] = deviceparms->chanscale[1];
     params.chanscale[2] = deviceparms->chanscale[2];
     params.chanscale[3] = deviceparms->chanscale[3];
+    // read_settings_thread fetched these V/div values at connect time.
+    // Use them as the baseline for detecting subsequent hardware changes.
+    if(params.modelserie == 2) {
+        for(int ch = 0; ch < 2; ++ch) {
+            if(!ds2_channel_scale_sync.valid[ch] &&
+               std::isfinite(deviceparms->chanscale[ch]) &&
+               deviceparms->chanscale[ch] > 0.0) {
+                ds2_channel_scale_sync.last_polled[ch] = deviceparms->chanscale[ch];
+                ds2_channel_scale_sync.valid[ch] = true;
+            }
+        }
+    }
     params.countersrc = deviceparms->countersrc;
     params.cmd_cue_idx_in = deviceparms->cmd_cue_idx_in;
     params.math_fft_src = deviceparms->math_fft_src;
@@ -641,6 +667,23 @@ void screen_thread::get_params(struct device_settings *dev_parms)
                 dev_parms->current_screen_sf = 100.0 / new_scale;
         }
         params.ds2_timescale_change_pending = 0;
+    }
+    // Copy CH1/CH2 V/div to the GUI only if the GUI still contains the old
+    // scope value. This prevents a recent user command in DSRemote from being
+    // replaced by a stale hardware answer. RAW and voltage cursors use this
+    // same dev_parms->chanscale[] value; no additional rendering changes.
+    if(params.modelserie == 2) {
+        for(int ch = 0; ch < 2; ++ch) {
+            if(!ds2_channel_scale_sync.pending[ch]) continue;
+            const double from = ds2_channel_scale_sync.change_from[ch];
+            const double to = ds2_channel_scale_sync.change_to[ch];
+            const double tolerance = std::max(1e-12, std::fabs(from) * 1e-6);
+            if(std::isfinite(to) && to > 0.0 &&
+                std::fabs(dev_parms->chanscale[ch] - from) <= tolerance) {
+                dev_parms->chanscale[ch] = to;
+            }
+            ds2_channel_scale_sync.pending[ch] = false;
+        }
     }
     if(dev_parms->thread_job == TMC_THRD_JOB_TRIGEDGELEV)
     {
@@ -825,8 +868,8 @@ int screen_thread::get_devicestatus()
         }
     }
 
-    // DS2302: CH1-/CH2-Position, Horizontalposition UND Zeitbasis
-    // aus einem zusammengehoerigen Status-Poll lesen.
+    // DS2302: CH1-/CH2-Position UND Vertikalskalierung sowie
+    // Horizontalposition und Zeitbasis im selben Status-Poll lesen.
     if(params.modelserie == 2 &&
         ds2_position_sync_timer.isValid() &&
         ds2_position_sync_timer.elapsed() >= 1000)
@@ -834,10 +877,12 @@ int screen_thread::get_devicestatus()
         ds2_position_sync_timer.restart();
 
         QString ch1_text, ch2_text, time_text, scale_text;
-        QString disp1_text, disp2_text;
+        QString disp1_text, disp2_text, vscale1_text, vscale2_text;
 
         if(!ds2_scpi_query(device, ":CHAN1:OFFS?", ch1_text) ||
             !ds2_scpi_query(device, ":CHAN2:OFFS?", ch2_text) ||
+            !ds2_scpi_query(device, ":CHAN1:SCAL?", vscale1_text) ||
+            !ds2_scpi_query(device, ":CHAN2:SCAL?", vscale2_text) ||
             !ds2_scpi_query(device, ":TIM:OFFS?", time_text) ||
             !ds2_scpi_query(device, ":TIM:SCAL?", scale_text) ||
             !ds2_scpi_query(device, ":CHAN1:DISP?", disp1_text) ||
@@ -848,12 +893,18 @@ int screen_thread::get_devicestatus()
         }
 
         bool ok1 = false, ok2 = false, ok3 = false, ok4 = false;
+        bool ok5 = false, ok6 = false;
 
         const double ch1 = ch1_text.toDouble(&ok1);
         const double ch2 = ch2_text.toDouble(&ok2);
         const double tim = time_text.toDouble(&ok3);
         const double scale = scale_text.toDouble(&ok4);
+        const double vscale1 = vscale1_text.toDouble(&ok5);
+        const double vscale2 = vscale2_text.toDouble(&ok6);
 
+        // CH1 and CH2 scales are checked independently below. On this DS2302,
+        // :CHANn:SCAL? returns 0 for an inactive channel; that must never
+        // block syncing the other channel, positions or the timebase.
         if(ok1 && ok2 && ok3 && ok4 &&
             std::isfinite(ch1) &&
             std::isfinite(ch2) &&
@@ -863,6 +914,40 @@ int screen_thread::get_devicestatus()
             params.ds2_position_chanoffset[0] = ch1;
             params.ds2_position_chanoffset[1] = ch2;
             params.ds2_position_timeoffset = tim;
+
+            // Changes made on the physical CH1/CH2 scale knobs are published
+            // event-by-event, not copied blindly from every poll. This is
+            // symmetric with the existing horizontal timebase handling.
+            const double vertical_scales[2] = {vscale1, vscale2};
+            const bool vertical_parsed[2] = {ok5, ok6};
+            for(int ch = 0; ch < 2; ++ch) {
+                const double current = vertical_scales[ch];
+                // A switched-off CHn returns 0 V/div. Keep its previous
+                // calibration, but do not reject the other channel's update.
+                if(!vertical_parsed[ch] || !std::isfinite(current) || current <= 0.0)
+                    continue;
+
+                if(ds2_channel_scale_sync.valid[ch]) {
+                    const double previous = ds2_channel_scale_sync.last_polled[ch];
+                    const double tolerance =
+                        std::max(1e-12, std::fabs(previous) * 1e-6);
+                    if(std::fabs(current - previous) > tolerance) {
+                        ds2_channel_scale_sync.change_from[ch] = previous;
+                        ds2_channel_scale_sync.change_to[ch] = current;
+                        ds2_channel_scale_sync.pending[ch] = true;
+                    }
+                }
+                else if(!std::isfinite(params.chanscale[ch]) ||
+                        params.chanscale[ch] <= 0.0) {
+                    // First valid scale after activating a previously OFF
+                    // channel: initialize the GUI value instead of leaving 0.
+                    ds2_channel_scale_sync.change_from[ch] = params.chanscale[ch];
+                    ds2_channel_scale_sync.change_to[ch] = current;
+                    ds2_channel_scale_sync.pending[ch] = true;
+                }
+                ds2_channel_scale_sync.last_polled[ch] = current;
+                ds2_channel_scale_sync.valid[ch] = true;
+            }
 
             // Only publish an actual CHANGE measured at the scope.
             // Always keep the previous scope scale for the GUI-side conflict check.
@@ -1405,6 +1490,11 @@ void screen_thread::run()
         unsigned ticket = 0;
         if(ds2_raw_take_request(ticket))
         {
+            std::fprintf(stderr,
+                         "DS2302 RAW-DIAG START: generation=%u trigger=%d depth=%d CH1=%d CH2=%d\n",
+                         ticket, params.triggerstatus, params.memdepth,
+                         int(bool(params.chandisplay[0])), int(bool(params.chandisplay[1])));
+            std::fflush(stderr);
             DS2RawSnapshot snap;
             snap.enabled = true;
             if(params.triggerstatus != 5)
@@ -1448,6 +1538,11 @@ void screen_thread::run()
                     }
                 }
             }
+            const QByteArray diagMessage = snap.message.toUtf8();
+            std::fprintf(stderr,
+                         "DS2302 RAW-DIAG RESULT: generation=%u complete=%d message=%s\n",
+                         ticket, int(snap.complete), diagMessage.constData());
+            std::fflush(stderr);
             ds2_raw_publish(ticket, snap);
         }
     }

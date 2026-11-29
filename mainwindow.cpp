@@ -33,6 +33,25 @@
 #include "save_data.cpp"
 #include "interface.cpp"
 #include "serial_decoder.cpp"
+#include <cmath>
+#include <QCoreApplication>
+#include <QEventLoop>
+
+// DS2302_SAFE_CONNECT_V1: a single bounded read-only readiness probe.
+// No automatic retries and no SCPI writes that change the instrument setup.
+static bool ds2_probe_instrument_ready(struct tmcdev *device)
+{
+  if(!device) return false;
+  // This command previously failed during a premature startup. Test it before
+  // the long sequence in read_settings_thread, never after the first error.
+  if(tmc_write(":ACQ:SRAT?") != 10) return false;
+  if(tmc_read() < 1) return false;
+  const double samplerate = atof(device->buf);
+  if(!std::isfinite(samplerate) || samplerate <= 0.0) return false;
+  fprintf(stderr, "DS2302 STARTUP: ready probe :ACQ:SRAT? = %.8g Sa/s\n", samplerate);
+  fflush(stderr);
+  return true;
+}
 
 
 void UI_Mainwindow::open_settings_dialog()
@@ -53,6 +72,9 @@ void UI_Mainwindow::open_connection()
   QSettings settings;
 
   QMessageBox msgBox;
+  // DS2302_STARTUP_STATUS_V1: Show status before the SafeConnect grace period.
+  // This does not change the LAN startup, timeout or readiness logic.
+  QMessageBox startupBox(this);
 
   lan_connect_thread lan_cn_thrd;
 
@@ -177,8 +199,10 @@ void UI_Mainwindow::open_connection()
     if(msgBox.exec() != QDialog::Accepted)
     {
       statusLabel->setText("Connection aborted");
-      lan_cn_thrd.terminate();
-      lan_cn_thrd.wait(20000);
+      // The connect worker may be inside getaddrinfo/connect/open. Never
+      // kill it while tmc_open_lan() is constructing global LAN resources.
+      lan_cn_thrd.requestInterruption();
+      lan_cn_thrd.wait();  // IPv4 connect is bounded inside osclan::open().
       snprintf(str, 4096, "Connection aborted");
       disconnect(&lan_cn_thrd, 0, 0, 0);
       goto OC_OUT_ERROR;
@@ -194,6 +218,41 @@ void UI_Mainwindow::open_connection()
       snprintf(str, 4096, "Can not open connection to %s", dev_str);
       goto OC_OUT_ERROR;
     }    
+  }
+
+  // The existing "Reading instrument settings..." dialog is opened only
+  // in get_device_settings(), AFTER the SafeConnect delays and readiness probe.
+  // Give visible feedback already during those synchronous startup steps.
+  // No Abort button here: socket I/O still runs on this GUI thread, whereas
+  // the later settings reader runs in its own abortable worker thread.
+  if(devparms.connectiontype == 1)
+  {
+    startupBox.setWindowTitle("DSRemote");
+    startupBox.setIcon(QMessageBox::NoIcon);
+    startupBox.setText("Reading instrument settings...");
+    startupBox.setInformativeText("Waiting for instrument startup...");
+    startupBox.setStandardButtons(QMessageBox::NoButton);
+    startupBox.setWindowModality(Qt::ApplicationModal);
+    statusLabel->setText("Waiting for instrument startup...");
+    startupBox.show();
+    // Paint the box before QThread::msleep() blocks this GUI thread.
+    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+  }
+
+  // A TCP connection does NOT prove that the acquisition firmware is ready.
+  // In the startup phase shorten the LAN I/O timeout, so a non-responsive
+  // scope cannot hold the UI for 10 s per query. No retry in this session.
+  if(devparms.connectiontype == 1 && !tmc_set_lan_timeout_ms(3000))
+  {
+    snprintf(str, 4096, "Cannot configure LAN startup timeout for %s", dev_str);
+    goto OC_OUT_ERROR;
+  }
+  if(devparms.connectiontype == 1)
+  {
+    // Passive grace period: the TCP port may become reachable before the
+    // firmware has completed the rest of its boot sequence.
+    statusLabel->setText("Waiting for instrument startup...");
+    QThread::msleep(2500);
   }
 
   if(tmc_write("*IDN?") != 5)
@@ -281,6 +340,8 @@ void UI_Mainwindow::open_connection()
      (devparms.modelserie != 1) &&
      (devparms.modelserie != 2))
   {
+    // Keep the compatibility warning unobstructed by the startup box.
+    startupBox.hide();
     msgBox.setIcon(QMessageBox::Warning);
     msgBox.setText("Unsupported device detected.");
     msgBox.setInformativeText("This software has not been tested with your device.\n"
@@ -301,8 +362,40 @@ void UI_Mainwindow::open_connection()
 
       return;
     }
+    if(devparms.connectiontype == 1)
+    {
+      startupBox.show();
+      QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+    }
   }
 
+  if(devparms.connectiontype == 1)
+  {
+    // Only after a valid *IDN? identification: give acquisition firmware a
+    // brief settle period before the first extended settings transaction.
+    // This is a mitigation, not a hardware-ready guarantee.
+    statusLabel->setText("Checking instrument readiness...");
+    startupBox.setInformativeText("Checking instrument readiness...");
+    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+    QThread::msleep(1500);
+    if(!ds2_probe_instrument_ready(device))
+    {
+      snprintf(str, 4096,
+               "The oscilloscope did not answer the acquisition readiness check.\n"
+               "The TCP session will be closed without reading settings.\n"
+               "Wait until the instrument has fully started before reconnecting.");
+      goto OC_OUT_ERROR;
+    }
+    if(!tmc_set_lan_timeout_ms(10000))
+    {
+      snprintf(str, 4096, "Cannot restore normal LAN timeout");
+      goto OC_OUT_ERROR;
+    }
+  }
+
+  // Hand over to the existing abortable "Reading instrument settings..."
+  // dialog in get_device_settings(); never display two progress boxes at once.
+  startupBox.hide();
   if(get_device_settings())
   {
     strlcpy(str, "Can not read device settings", 4096);
@@ -443,6 +536,8 @@ void UI_Mainwindow::open_connection()
 
 OC_OUT_ERROR:
 
+  // A startup error must close its status box before the error dialog opens.
+  startupBox.hide();
   statusLabel->setText("Disconnected");
 
   devparms.connected = 0;
@@ -472,13 +567,20 @@ void UI_Mainwindow::close_connection()
 
   if(scrn_thread->wait(5000) == false)
   {
-    scrn_thread->terminate();
-
-    scrn_thread->wait(5000);
-
-    pthread_mutex_trylock(&devparms.mutexx);
-    pthread_mutex_unlock(&devparms.mutexx);
-
+    if(devparms.connectiontype == 1)
+    {
+      // Abort the blocked SCPI socket read, then JOIN its worker before
+      // tmc_close() releases the shared device and transport.
+      fprintf(stderr, "DS2302 DISCONNECT: screen thread still busy; interrupting socket I/O\n");
+      tmc_interrupt_lan_io();
+      scrn_thread->wait();
+    }
+    else
+    {
+      // Preserve the original USB timeout fallback, not used for LAN.
+      scrn_thread->terminate();
+      scrn_thread->wait();
+    }
     scrn_thread->h_busy = 0;
   }
 
@@ -582,11 +684,20 @@ void UI_Mainwindow::closeEvent(QCloseEvent *cl_event)
 
   adjdial_timer->stop();
 
-  scrn_thread->wait(5000);
-
-  scrn_thread->terminate();
-
-  scrn_thread->wait(5000);
+  if(!scrn_thread->wait(5000))
+  {
+    if(devparms.connectiontype == 1)
+    {
+      fprintf(stderr, "DS2302 EXIT: interrupting pending socket I/O\n");
+      tmc_interrupt_lan_io();
+      scrn_thread->wait();  // never free transport before worker finishes
+    }
+    else
+    {
+      scrn_thread->terminate();
+      scrn_thread->wait();
+    }
+  }
 
   devparms.screenupdates_on = 0;
 
@@ -624,8 +735,18 @@ int UI_Mainwindow::get_device_settings(int delay)
   if(msgBox.exec() != QDialog::Accepted)
   {
     statusLabel->setText("Reading settings aborted");
-    rd_set_thrd.terminate();
-    rd_set_thrd.wait(20000);
+    if(devparms.connectiontype == 1)
+    {
+      // Never terminate() a worker while it is in a socket read. Wake it,
+      // then join before its stack object and shared device are destroyed.
+      tmc_interrupt_lan_io();
+      rd_set_thrd.wait();
+    }
+    else
+    {
+      rd_set_thrd.terminate();
+      rd_set_thrd.wait();
+    }
     snprintf(str, 4096, "Reading settings aborted");
     disconnect(&rd_set_thrd, 0, 0, 0);
     return -1;

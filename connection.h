@@ -50,6 +50,9 @@ int tmc_write(const char *);
 int tmc_read(void);
 struct tmcdev * tmc_open_lan(const char *);
 void tmc_flush(void);
+// LAN startup guard / cooperative disconnect; USB path remains unchanged.
+bool tmc_set_lan_timeout_ms(unsigned milliseconds);
+void tmc_interrupt_lan_io(void);
 
 
 

@@ -216,6 +216,18 @@ int tmc_write(const char *cmd)
     return len;
 }
 
+bool tmc_set_lan_timeout_ms(unsigned milliseconds)
+{
+    return tmc_connection_type == 1 && ocs && tmc_device &&
+           tmc_device->fd >= 0 && ocs->setTimeoutMs(milliseconds);
+}
+
+void tmc_interrupt_lan_io(void)
+{
+    if(tmc_connection_type == 1 && ocs && tmc_device && tmc_device->fd >= 0)
+        ocs->interruptIO();
+}
+
 void tmc_flush(void)
 {
     if(tmc_connection_type == 1 && tmc_device && tmc_device->fd >= 0 && ocs)

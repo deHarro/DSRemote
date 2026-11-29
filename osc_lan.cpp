@@ -256,3 +256,32 @@ void osclan::flush() {
         if(::recv(p->fd, scratch, sizeof(scratch), 0) <= 0) break;
     }
 }
+
+// DS2302_SAFE_CONNECT_V1: shorten the initial readiness probe's socket timeout.
+// Normal scope reads use the original 10000-ms timeout again after the probe.
+bool osclan::setTimeoutMs(unsigned milliseconds) {
+    if(p->fd == INVALID_FD || milliseconds < 100 || milliseconds > 60000) return false;
+#ifdef _WIN32
+    DWORD timeout = static_cast<DWORD>(milliseconds);
+    return ::setsockopt(p->fd, SOL_SOCKET, SO_RCVTIMEO,
+                        reinterpret_cast<const char*>(&timeout), sizeof(timeout)) == 0 &&
+           ::setsockopt(p->fd, SOL_SOCKET, SO_SNDTIMEO,
+                        reinterpret_cast<const char*>(&timeout), sizeof(timeout)) == 0;
+#else
+    timeval timeout = { static_cast<long>(milliseconds / 1000),
+                        static_cast<long>((milliseconds % 1000) * 1000) };
+    return ::setsockopt(p->fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0 &&
+           ::setsockopt(p->fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0;
+#endif
+}
+
+void osclan::interruptIO() {
+    // shutdown wakes a blocking receive. Do NOT close/free here, since the
+    // read_settings/screen worker still owns the ongoing SCPI transaction.
+    if(p->fd == INVALID_FD) return;
+#ifdef _WIN32
+    ::shutdown(p->fd, SD_BOTH);
+#else
+    ::shutdown(p->fd, SHUT_RDWR);
+#endif
+}

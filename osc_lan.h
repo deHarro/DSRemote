@@ -16,6 +16,11 @@ public:
     int readExact(char *data, int len);
     int readLine(char *data, int max_len); // includes '\n'; -1 on failure
     void flush();
+    // Only changes the timeout for subsequent socket I/O. No SCPI command.
+    bool setTimeoutMs(unsigned milliseconds);
+    // Interrupt a blocked recv/send without freeing the socket. The caller
+    // MUST wait for the worker thread to exit before calling close()/tmc_close().
+    void interruptIO();
 
 private:
     struct Impl;

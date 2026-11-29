@@ -54,6 +54,7 @@
 #include <QSizePolicy>
 #include <QTimer>
 #include <cmath>
+#include <cstdio>
 #include <algorithm>
 #include <functional>
 #include <memory>
@@ -338,7 +339,16 @@ public:
     QString message;
     QString tooltip;
     QString color = "#babfc5";
-    if(!s.enabled)
+    // A failed FIRST load has enabled=false and no cache. Show its error
+    // explicitly instead of accidentally falling through to LIVE / NORM.
+    if(s.load_failed)
+    {
+      message = QString("RAW-LADEFEHLER: %1").arg(s.message);
+      tooltip = s.message;
+      if(has_cache) tooltip += QString(" (Alter RAW-Snapshot %1 bleibt gespeichert.)").arg(stored);
+      color = "#ff8178";
+    }
+    else if(!s.enabled)
     {
       message = QString("LIVE %1 / NORM").arg(live);
       tooltip = has_cache ? QString("LIVE-Daten. RAW-Snapshot gespeichert: %1. ").arg(stored)
@@ -1576,6 +1586,12 @@ SignalCurve::SignalCurve(QWidget *w_parent) : QWidget(w_parent)
   connect(raw_shortcut, &QShortcut::activated, this, raw_toggle_requested);
   connect(raw_controls->toggleButton, &QToolButton::clicked, this, raw_toggle_requested);
   connect(raw_controls->reloadButton, &QToolButton::clicked, this, [this]() {
+    const int model = devparms ? devparms->modelserie : -1;
+    const int connected = devparms ? devparms->connected : -1;
+    const int trigger = devparms ? devparms->triggerstatus : -1;
+    std::fprintf(stderr, "DS2302 RAW-DIAG UI: klick model=%d connected=%d trigger=%d (STOP=5)\n",
+                 model, connected, trigger);
+    std::fflush(stderr);
     if(!devparms || devparms->modelserie != 2 || !devparms->connected) return;
     // UI check AND worker check; no new acquisition in RUN.
     if(devparms->triggerstatus != 5)
@@ -1583,7 +1599,9 @@ SignalCurve::SignalCurve(QWidget *w_parent) : QWidget(w_parent)
       QToolTip::showText(QCursor::pos(), "RAW laden nur bei STOP.");
       return;
     }
-    ds2_raw_reload();
+    const bool queued = ds2_raw_reload();
+    std::fprintf(stderr, "DS2302 RAW-DIAG UI: reload queued=%d\n", int(queued));
+    std::fflush(stderr);
     update();
   });
   QTimer *raw_ui_timer = new QTimer(this);

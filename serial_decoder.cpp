@@ -1114,13 +1114,13 @@ void UI_Mainwindow::serial_decoder(struct device_settings *d_parms)
 }
 
 
-inline unsigned char UI_Mainwindow::reverse_bitorder_8(unsigned char byte)
+inline unsigned char UI_Mainwindow::reverse_bitorder_8(unsigned char value)
 {
-  byte = (byte & 0xf0) >> 4 | (byte & 0x0f) << 4;
-  byte = (byte & 0xcc) >> 2 | (byte & 0x33) << 2;
-  byte = (byte & 0xaa) >> 1 | (byte & 0x55) << 1;
+  value = (value & 0xf0) >> 4 | (value & 0x0f) << 4;
+  value = (value & 0xcc) >> 2 | (value & 0x33) << 2;
+  value = (value & 0xaa) >> 1 | (value & 0x55) << 1;
 
-  return byte;
+  return value;
 }
 
 

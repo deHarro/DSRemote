@@ -427,7 +427,7 @@ double TDial::polar_to_degr(double px, double py)
 
 void TDial::wheelEvent(QWheelEvent *wheel_event)
 {
-  dial_grad += (wheel_event->delta() / 8);
+  dial_grad += (wheel_event->angleDelta().y() / 8);
 
   process_rotation();
 

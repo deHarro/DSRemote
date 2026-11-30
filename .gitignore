@@ -23,3 +23,6 @@
 # Lokale Qt-Creator-Einstellungen
 /.qtcreator/
 *.pro.user*
+
+# Readme lokal behalten
+/README_DS2302_SWEEP_DIAG_V1.md

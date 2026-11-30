@@ -494,6 +494,7 @@ void screen_thread::set_device(struct tmcdev *tmdev)
     // A reconnect starts a fresh scope-scale baseline.
     ds2_channel_scale_sync = DS2ChannelScaleSync();
 
+    ds2_sweep_diag.reset();
     device = tmdev;
 
     ds2_trigger_sync_timer.start();
@@ -1227,6 +1228,12 @@ void screen_thread::run()
 {
     int i, j, k, n=0, chns=0, line, cmd_sent=0;
 
+    extern int tmc_connection_type;
+    bool diagActive = false;
+    int diagPoints[2] = {0, 0};
+    QByteArray diagRaw[2];
+    bool diagChannels[2] = {false, false};
+
     char str[512];
 
     double y_incr, binsz;
@@ -1547,6 +1554,13 @@ void screen_thread::run()
         }
     }
 
+    // Diagnostic input: raw BYTE payload, never changes the displayed traces.
+    // These arrays stay local to this run, not shared with the GUI.
+    diagActive = (params.modelserie == 2 &&
+                  tmc_connection_type && ds2_sweep_diag.enabled());
+    diagChannels[0] = bool(params.chandisplay[0]);
+    diagChannels[1] = bool(params.chandisplay[1]);
+
     // DS2302 SINGLE live update: poll NORM waveform data while the Rigol
     // reports TD (triggered, acquisition still running), just like RUN.
     // The bounded NORM-LAN recovery in tmc_read() discards malformed
@@ -1672,6 +1686,7 @@ void screen_thread::run()
                 // The LAN receiver discarded one malformed but bounded NORM
                 // reply and drained it to LF. Do not re-read the same response.
                 // Skip this frame and allow the next normal screen poll.
+                if(diagActive) ds2_sweep_diag.recoveredBlock();
                 params.wavebufsz = 0;
                 params.result = TMC_THRD_RESULT_SCRN;
                 h_busy = 0;
@@ -1694,6 +1709,11 @@ void screen_thread::run()
             if(n < 32)
             {
                 n = 0;
+            }
+
+            if(diagActive && i < 2) {
+                diagPoints[i] = n;
+                if(n > 0) diagRaw[i] = QByteArray(device->buf, n);
             }
 
             for(j=0; j<n; j++)
@@ -1757,6 +1777,13 @@ void screen_thread::run()
             }
         }
 
+        // Observe once after both channel reads: no new SCPI requests,
+        // no changes to RUN/SINGLE, and no effect on params.wavebufsz.
+        if(diagActive) {
+            ds2_sweep_diag.observe(deviceparms->timebasescale,
+                                   params.triggerstatus, diagPoints,
+                                   diagRaw, diagChannels);
+        }
         params.wavebufsz = n;
     }
     else  // triggerstatus is "wait"
@@ -1770,6 +1797,7 @@ void screen_thread::run()
 
 OUT_ERROR:
 
+    if(diagActive) ds2_sweep_diag.readError(line);
     params.result = TMC_THRD_RESULT_NONE;
 
     snprintf(str, 512, "An error occurred while reading screen data from device.\n"

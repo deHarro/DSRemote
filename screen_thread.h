@@ -44,6 +44,7 @@
 #include "utils.h"
 #include "connection.h"
 #include "tmc_dev.h"
+#include "sweep_diagnostic.h"
 
 #include "third_party/kiss_fft/kiss_fftr.h"
 
@@ -142,6 +143,9 @@ private:
   struct tmcdev *device;
 
   struct device_settings *deviceparms;
+
+  // Optional, passive LAN waveform diagnostic (off by default).
+  Ds2SweepDiagnostic ds2_sweep_diag;
 
   void run();
 
